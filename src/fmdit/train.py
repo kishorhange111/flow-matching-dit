@@ -95,6 +95,8 @@ def main(argv=None):
     ap.add_argument("--snap-every", type=int, default=10_000)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--amp", default="fp16", choices=["fp16", "bf16"],
+                    help="bf16 needs no grad scaler (Ampere and newer)")  # fmt: skip
     a = ap.parse_args(argv)
     deadline = time.time() + 60 * a.budget_min
     os.makedirs(a.out, exist_ok=True)
@@ -104,7 +106,9 @@ def main(argv=None):
     X, Y = cifar10(a.data, dev)
     model = DiT(**CONFIGS[a.size]).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.0, betas=(0.9, 0.99))
-    scaler = torch.amp.GradScaler("cuda", enabled=cuda)
+    amp_dtype = torch.bfloat16 if a.amp == "bf16" else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=cuda and a.amp == "fp16")
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     ema = EMA(model, a.ema)
     step = 0
     ck = os.path.join(a.out, "ckpt.pt")
@@ -142,7 +146,7 @@ def main(argv=None):
         x = to_model_range(X[idx], flip)
         for g in opt.param_groups:
             g["lr"] = a.lr * min(1.0, (step + 1) / a.warmup)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=cuda):
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=cuda):
             loss = fm_loss(model, x, Y[idx], a.schedule, a.p_uncond, model.n_classes)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
